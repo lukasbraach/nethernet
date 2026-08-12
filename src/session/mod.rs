@@ -5,13 +5,24 @@ use crate::protocol::constants::{
 use crate::protocol::{Message, MessageSegment};
 use bytes::Bytes;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::{Mutex, mpsc};
+use tokio::time::{Instant, sleep};
 use tokio_util::sync::CancellationToken;
 use tracing;
 use webrtc::data::data_channel::DataChannel as DetachedDataChannel;
 use webrtc::data_channel::RTCDataChannel;
 use webrtc::ice_transport::ice_connection_state::RTCIceConnectionState;
 use webrtc::peer_connection::RTCPeerConnection;
+
+/// How long [`Session::close`] waits for queued data to reach the peer.
+///
+/// Generous on purpose: the cost of waiting too long is a slow close, and the cost of
+/// not waiting is silently losing whatever was written last.
+pub const DEFAULT_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How often [`Session::flush`] re-checks the send queue.
+const FLUSH_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// Observes every raw data-channel message as it arrives, remaining-segment
 /// counter byte included, before it is parsed or reassembled.
@@ -310,11 +321,20 @@ impl Session {
 
     /// Shuts down the session by marking it closed and closing any attached data channels and the peer connection.
     ///
+    /// Detached channels are **drained first**: see [`Session::flush`]. Skipping that
+    /// discards anything still queued, because closing a data channel resets its SCTP
+    /// stream and a reset drops outstanding data.
+    ///
     /// After this call the session is considered closed; calling `close` again is a no-op.
     pub async fn close(&self) -> Result<()> {
         if self.closed.is_cancelled() {
             return Ok(());
         }
+
+        // Before cancelling: a drained channel is the difference between the peer
+        // receiving the last thing written and never seeing it.
+        let _ = self.flush(DEFAULT_FLUSH_TIMEOUT).await;
+
         self.closed.cancel();
 
         // Acquire lock, clone the channel, drop the lock, then close
@@ -365,6 +385,50 @@ impl Session {
     /// `None` for a session built by [`Session::from_detached_channels`].
     pub fn peer_connection(&self) -> Option<Arc<RTCPeerConnection>> {
         self.peer_connection.clone()
+    }
+
+    /// Bytes still queued for the peer on the detached reliable channel.
+    ///
+    /// `None` for a session that has no detached channel (nothing to report — the
+    /// callback-driven path does not expose a send queue).
+    pub async fn buffered_amount(&self) -> Option<usize> {
+        let channel = self.reliable_detached.lock().await.clone();
+        channel.map(|channel| channel.buffered_amount())
+    }
+
+    /// Wait until everything written has left for the peer, or `timeout` elapses.
+    ///
+    /// Returns `true` if the queue drained. **Call this before closing** if the last
+    /// thing written matters. Closing a data channel resets its SCTP stream
+    /// (RFC 6525), `Stream::shutdown` sends that reset immediately without consulting
+    /// `buffered_amount`, and a reset discards outstanding data — so a large write
+    /// followed promptly by a close reaches the peer only by luck. That is the whole
+    /// hazard: the writer sees `Ok`, the reader sees nothing, and nothing logs an
+    /// error on either side.
+    ///
+    /// Only the reliable channel is drained. The unreliable one makes no delivery
+    /// promise worth waiting on.
+    pub async fn flush(&self, timeout: Duration) -> bool {
+        let Some(channel) = self.reliable_detached.lock().await.clone() else {
+            return true;
+        };
+
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if channel.buffered_amount() == 0 {
+                return true;
+            }
+            sleep(FLUSH_POLL_INTERVAL).await;
+        }
+
+        let remaining = channel.buffered_amount();
+        if remaining > 0 {
+            tracing::warn!(
+                remaining,
+                "closing with data still queued; the peer will not receive it"
+            );
+        }
+        remaining == 0
     }
 
     /// Reports whether the session has been closed.
