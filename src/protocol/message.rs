@@ -1,5 +1,5 @@
 use crate::error::{NethernetError, Result};
-use crate::protocol::constants::MAX_MESSAGE_SIZE;
+use crate::protocol::constants::{MAX_MESSAGE_SIZE, MAX_SEGMENTS};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
 /// Message segment
@@ -136,32 +136,29 @@ impl Message {
 
         let segment_count = len.div_ceil(MAX_MESSAGE_SIZE);
 
-        if segment_count > 255 {
+        if segment_count > MAX_SEGMENTS {
             return Err(NethernetError::MessageTooLarge(len));
         }
 
         // PRE-ALLOC
         let mut segments = Vec::with_capacity(segment_count);
 
-        let mut remaining = data;
-        let mut left = segment_count as u8;
+        // The counter is kept as a `usize` and narrowed per segment. Counting down
+        // in a `u8` cannot express the 256-segment case at all: `256 as u8` is 0,
+        // and the first decrement underflows.
+        let mut rest = data;
+        let mut remaining = segment_count - 1;
 
-        // Fast path
-        while remaining.len() > MAX_MESSAGE_SIZE {
-            left -= 1;
-
-            let chunk = remaining.split_to(MAX_MESSAGE_SIZE);
-
-            segments.push(MessageSegment::new(left, chunk));
+        while !rest.is_empty() {
+            let chunk = rest.split_to(rest.len().min(MAX_MESSAGE_SIZE));
+            let counter =
+                u8::try_from(remaining).expect("MAX_SEGMENTS bounds the counter to u8::MAX");
+            segments.push(MessageSegment::new(counter, chunk));
+            remaining = remaining.saturating_sub(1);
         }
 
-        // Last chunk
-        if !remaining.is_empty() {
-            left -= 1;
-            segments.push(MessageSegment::new(left, remaining));
-        }
-
-        debug_assert_eq!(left, 0);
+        debug_assert_eq!(segments.len(), segment_count);
+        debug_assert_eq!(segments.last().map(|s| s.remaining_segments), Some(0));
 
         Ok(segments)
     }
@@ -190,6 +187,35 @@ mod tests {
         assert_eq!(segments.len(), 1);
         assert_eq!(segments[0].remaining_segments, 0);
         assert_eq!(segments[0].data, data);
+    }
+
+    /// 256 segments is legal; 257 is not.
+    ///
+    /// The counter counts down from `segment_count - 1`, so the ceiling is
+    /// `u8::MAX + 1` and the old `> 255` check refused the largest legal message.
+    /// Buying that boundary costs 64 MiB of zeroed pages per case, which is the
+    /// only way to reach it — the size is the input `split_into_segments` keys on.
+    #[test]
+    fn test_the_segment_ceiling_is_256_not_255() {
+        let largest = MAX_MESSAGE_SIZE * MAX_SEGMENTS;
+
+        let segments = Message::split_into_segments(Bytes::from(vec![0u8; largest]))
+            .expect("256 segments is the maximum go-nethernet sends, not one over it");
+        assert_eq!(segments.len(), MAX_SEGMENTS);
+        assert_eq!(
+            segments[0].remaining_segments,
+            u8::MAX,
+            "the first of 256 segments promises 255 more"
+        );
+        assert_eq!(segments[MAX_SEGMENTS - 1].remaining_segments, 0);
+
+        assert!(
+            matches!(
+                Message::split_into_segments(Bytes::from(vec![0u8; largest + 1])),
+                Err(NethernetError::MessageTooLarge(_))
+            ),
+            "one byte past 256 segments has no representable counter"
+        );
     }
 
     #[test]
