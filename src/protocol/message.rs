@@ -53,8 +53,14 @@ impl MessageSegment {
 /// Complete message - data assembled from segments
 #[derive(Debug, Clone)]
 pub struct Message {
-    /// Expected segment count
-    expected_segments: u8,
+    /// The remaining-segment counter carried by the last segment received.
+    ///
+    /// Held as the counter itself rather than as a total, mirroring go-nethernet's
+    /// `dataChannel.segments`. A total cannot be represented: the first segment of
+    /// a maximum-length message carries 255, and `255 + 1` does not fit in a `u8`.
+    /// Because a message is delivered and the buffer reset the moment the counter
+    /// reaches zero, `promised > 0` means exactly "mid-message".
+    promised: u8,
     /// Assembled data
     data: BytesMut,
 }
@@ -65,7 +71,7 @@ impl Message {
     /// The returned Message is initialized to expect no segments and has an empty internal buffer.
     pub fn new() -> Self {
         Self {
-            expected_segments: 0,
+            promised: 0,
             data: BytesMut::new(),
         }
     }
@@ -74,39 +80,39 @@ impl Message {
     ///
     /// This validates segment sequencing, appends the segment payload to the internal buffer, and resets internal state when a complete message is produced. If a segment is out of the expected order the accumulator is cleared and a `MessageParse` error is returned.
     pub fn add_segment(&mut self, segment: MessageSegment) -> Result<Option<Bytes>> {
-        // Set expected_segments if this is the first segment
-        if self.expected_segments == 0 && segment.remaining_segments > 0 {
-            self.expected_segments = segment.remaining_segments + 1;
-            // Pre-allocate buffer to avoid reallocations
-            let estimated = self.expected_segments as usize * MAX_MESSAGE_SIZE;
-            self.data.reserve(estimated);
+        // Check segment order. Mid-message the counter must decrement by exactly
+        // one; on a fresh Message any counter is acceptable, which matches
+        // go-nethernet (it cannot tell a first segment from a resynchronised one
+        // either).
+        if self.promised > 0 && self.promised - 1 != segment.remaining_segments {
+            let expected = self.promised - 1;
+            // Reset state before returning error to keep Message instance safe for reuse
+            self.data.clear();
+            self.promised = 0;
+            return Err(NethernetError::MessageParse(format!(
+                "Invalid segment sequence: expected {}, got {}",
+                expected, segment.remaining_segments
+            )));
         }
+        self.promised = segment.remaining_segments;
 
-        // Check segment order
-        if self.expected_segments > 0 {
-            let expected_remaining = self.expected_segments - 1;
-            if expected_remaining != segment.remaining_segments {
-                // Reset state before returning error to keep Message instance safe for reuse
-                self.data.clear();
-                self.expected_segments = 0;
-                return Err(NethernetError::MessageParse(format!(
-                    "Invalid segment sequence: expected {}, got {}",
-                    expected_remaining, segment.remaining_segments
-                )));
-            }
-            self.expected_segments -= 1;
-        }
-
-        // Add data
+        // Add data.
+        //
+        // Deliberately without pre-allocating for the segments still promised.
+        // `remaining_segments` is remote input, so sizing the buffer from it lets a
+        // single two-byte message claiming 255 more commit `256 * MAX_MESSAGE_SIZE`
+        // on demand, per channel, as often as the peer likes. go-nethernet dropped
+        // the same optimisation for the same reason ("Previously, message.data was
+        // pre-allocated for all possible segments. Since most messages are smaller
+        // than 256KB and don't require fragmentation, we no longer need to
+        // pre-allocate a large buffer."), and `BytesMut` amortises growth anyway.
         self.data.put(segment.data);
 
         // Return message if this is the last segment
-        if segment.remaining_segments == 0 {
-            let data = self.data.split().freeze();
-            self.expected_segments = 0;
-            Ok(Some(data))
-        } else {
+        if self.promised > 0 {
             Ok(None)
+        } else {
+            Ok(Some(self.data.split().freeze()))
         }
     }
 
@@ -197,6 +203,31 @@ mod tests {
         assert_eq!(segments[2].remaining_segments, 0);
     }
 
+    /// A message split into the maximum 256 segments must reassemble.
+    ///
+    /// Its first segment carries a remaining-counter of 255, which is the largest
+    /// legal value and the one that used to panic in debug builds (`255 + 1` on a
+    /// `u8`) and silently zero the sequencing state in release builds. Uses
+    /// one-byte payloads so the test costs 256 bytes rather than 64 MiB — the
+    /// counter is what is under test, not the chunk size.
+    #[test]
+    fn test_reassembly_of_the_maximum_segment_count() {
+        let mut message = Message::new();
+
+        for remaining in (0..=255u8).rev() {
+            let segment = MessageSegment::new(remaining, Bytes::from(vec![remaining]));
+            match message.add_segment(segment).unwrap() {
+                None => assert_ne!(remaining, 0, "only the last segment completes a message"),
+                Some(data) => {
+                    assert_eq!(remaining, 0, "completed early");
+                    assert_eq!(data.len(), 256, "every segment's bytes must be kept");
+                    assert_eq!(data[0], 255, "and kept in arrival order");
+                    assert_eq!(data[255], 0);
+                }
+            }
+        }
+    }
+
     #[test]
     fn test_reassembly() {
         let original_data = Bytes::from(vec![1u8; MAX_MESSAGE_SIZE * 2 + 100]);
@@ -244,24 +275,30 @@ mod tests {
         }
     }
 
+    /// The buffer must grow with the bytes that arrived, never with the count the
+    /// peer *claimed*.
+    ///
+    /// The counter is remote input. A reassembler that sizes its buffer from it
+    /// hands any peer on the LAN a memory amplifier: two bytes in, up to
+    /// `256 * MAX_MESSAGE_SIZE` committed, per channel, as often as it likes.
     #[test]
-    fn test_memory_efficient_allocation() {
-        // Create 10 segments of 100 bytes each
+    fn test_allocation_does_not_follow_the_peers_claim() {
         let segment_data = Bytes::from(vec![0u8; 100]);
         let mut message = Message::new();
 
-        // Add the first segment with remaining_segments = 9
-        let segment = MessageSegment::new(9, segment_data.clone());
-        message.add_segment(segment).unwrap();
+        // The most a single segment can promise: 255 more to come.
+        message
+            .add_segment(MessageSegment::new(255, segment_data))
+            .unwrap();
 
-        // Capacity should be at least 10 * 100 = 1000
-        // and no more than the 10 * MAX_MESSAGE_SIZE reserve requested above.
         let capacity = message.data.capacity();
-        assert!(capacity >= 1000, "Capacity {} too small", capacity);
         assert!(
-            capacity <= 10 * MAX_MESSAGE_SIZE,
-            "Capacity {} too large (over-allocation)",
-            capacity
+            capacity >= 100,
+            "the 100 bytes that actually arrived must be held, got {capacity}"
+        );
+        assert!(
+            capacity < MAX_MESSAGE_SIZE,
+            "capacity {capacity} tracks the peer's claim rather than the data received"
         );
     }
 }
