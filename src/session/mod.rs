@@ -1,23 +1,95 @@
 use crate::error::{NethernetError, Result};
-use crate::protocol::constants::DEFAULT_PACKET_CHANNEL_CAPACITY;
+use crate::protocol::constants::{
+    DEFAULT_PACKET_CHANNEL_CAPACITY, MAX_MESSAGE_SIZE, RELIABLE_CHANNEL, UNRELIABLE_CHANNEL,
+};
 use crate::protocol::{Message, MessageSegment};
 use bytes::Bytes;
 use std::sync::Arc;
-use tokio::sync::{Mutex, RwLock, mpsc};
+use tokio::sync::{Mutex, mpsc};
+use tokio_util::sync::CancellationToken;
 use tracing;
+use webrtc::data::data_channel::DataChannel as DetachedDataChannel;
 use webrtc::data_channel::RTCDataChannel;
 use webrtc::ice_transport::ice_connection_state::RTCIceConnectionState;
 use webrtc::peer_connection::RTCPeerConnection;
 
+/// Observes every raw data-channel message as it arrives, remaining-segment
+/// counter byte included, before it is parsed or reassembled.
+///
+/// Exists because the alternative is unusable: [`RTCDataChannel::on_message`] holds
+/// exactly one handler, so a caller who wants both to consume messages through a
+/// [`Session`] and to log or capture them has to choose. Arguments are the channel
+/// label and the bytes exactly as they arrived.
+pub type SegmentInspector = Arc<dyn Fn(&str, &Bytes) + Send + Sync>;
+
+/// The two detached data channels a [`Session`] can be built from, with their
+/// options.
+///
+/// Detaching is the only way to receive a conformant NetherNet message.
+/// `webrtc`'s own callback read loop uses a 65535-byte buffer
+/// (`DATA_CHANNEL_BUFFER_SIZE`), and `read_data_channel` *closes the stream* when a
+/// message does not fit, so a peer honouring the `a=max-message-size:262144` we
+/// advertise can kill the channel simply by using it. Detached, the buffer is ours.
+///
+/// Requires
+/// [`SettingEngine::detach_data_channels`](webrtc::api::setting_engine::SettingEngine::detach_data_channels)
+/// on the API that created the peer connection, and [`RTCDataChannel::detach`] only
+/// succeeds once the channel is open — inside an `on_data_channel` callback it is
+/// still `Connecting`, so detach from `on_open`.
+pub struct DetachedChannels {
+    /// `ReliableDataChannel`. Everything [`Session::recv`] yields comes from here.
+    pub reliable: Arc<DetachedDataChannel>,
+    /// `UnreliableDataChannel`. Read to keep its SCTP stream drained; see
+    /// [`Session::from_detached_channels`] for what happens to its messages.
+    pub unreliable: Arc<DetachedDataChannel>,
+    /// Optional observer for raw segments on both channels.
+    pub inspector: Option<SegmentInspector>,
+    /// Capacity of the queue of reassembled messages awaiting [`Session::recv`].
+    pub capacity: usize,
+}
+
+impl DetachedChannels {
+    /// The two channels, no inspector, default queue capacity.
+    pub fn new(reliable: Arc<DetachedDataChannel>, unreliable: Arc<DetachedDataChannel>) -> Self {
+        Self {
+            reliable,
+            unreliable,
+            inspector: None,
+            capacity: DEFAULT_PACKET_CHANNEL_CAPACITY,
+        }
+    }
+
+    /// Observe every raw segment on both channels before it is reassembled.
+    pub fn inspecting_segments(mut self, inspector: SegmentInspector) -> Self {
+        self.inspector = Some(inspector);
+        self
+    }
+}
+
 /// WebRTC session manager
 pub struct Session {
-    peer_connection: Arc<RTCPeerConnection>,
+    /// `None` for a session built by [`Session::from_detached_channels`], where the
+    /// caller drives ICE, DTLS and SCTP itself and there is no
+    /// [`RTCPeerConnection`] to own.
+    peer_connection: Option<Arc<RTCPeerConnection>>,
     reliable_channel: Arc<Mutex<Option<Arc<RTCDataChannel>>>>,
     unreliable_channel: Arc<Mutex<Option<Arc<RTCDataChannel>>>>,
+    /// Detached counterparts of the two channels above. A session uses one pair or
+    /// the other, never both.
+    reliable_detached: Arc<Mutex<Option<Arc<DetachedDataChannel>>>>,
+    unreliable_detached: Arc<Mutex<Option<Arc<DetachedDataChannel>>>>,
     message_buffer: Arc<Mutex<Message>>,
+    /// Held for the whole of a segmented write, so two concurrent [`Session::send`]
+    /// calls cannot interleave their segments. Interleaving is not a local problem:
+    /// it faults the *remote* reassembler, which reports a sequence error for a
+    /// message it received perfectly.
+    reliable_write: Arc<Mutex<()>>,
     packet_tx: mpsc::Sender<Bytes>,
     packet_rx: Arc<Mutex<mpsc::Receiver<Bytes>>>,
-    closed: Arc<RwLock<bool>>,
+    /// Cancelled on closure, by [`Session::close`] or by a framing fault in a read
+    /// loop. A token rather than a flag so a [`Session::recv`] already parked on an
+    /// empty queue wakes up instead of waiting for its caller's timeout.
+    closed: CancellationToken,
 }
 
 impl Session {
@@ -28,16 +100,85 @@ impl Session {
 
     /// Creates a Session backed by the given RTCPeerConnection and a bounded packet channel with the specified capacity.
     pub fn with_capacity(peer_connection: Arc<RTCPeerConnection>, capacity: usize) -> Self {
+        let mut session = Self::empty(capacity);
+        session.peer_connection = Some(peer_connection);
+        session
+    }
+
+    /// Creates a Session over two already-open **detached** data channels, reading
+    /// each in a task of its own.
+    ///
+    /// Use this when the caller owns the ICE, DTLS and SCTP transports directly
+    /// rather than through an [`RTCPeerConnection`] — which is what
+    /// `df-mc/go-nethernet` does, and what any implementation must do to hand-write
+    /// the session description vanilla Bedrock expects.
+    ///
+    /// Two behaviours worth knowing:
+    ///
+    /// * A framing fault — a message under two bytes, a remaining-segment counter
+    ///   that does not decrement by one, or any segmented message on
+    ///   `UnreliableDataChannel` — closes the session. That is go-nethernet's rule:
+    ///   once a segment sequence is broken the message can never be completed, so
+    ///   continuing would deliver silently truncated data.
+    /// * Messages reassembled on `UnreliableDataChannel` are handed to the
+    ///   inspector, logged, and dropped. [`Session::recv`] yields the reliable
+    ///   channel only, matching go-nethernet's `Conn.Read`/`ReadPacket`; its own
+    ///   comment notes the unreliable channel "seems to be unused" by the game. The
+    ///   channel is still read so its SCTP stream cannot stall.
+    pub fn from_detached_channels(channels: DetachedChannels) -> Self {
+        let DetachedChannels {
+            reliable,
+            unreliable,
+            inspector,
+            capacity,
+        } = channels;
+
+        let session = Self::empty(capacity);
+        let detached_channels = Arc::new([Arc::clone(&reliable), Arc::clone(&unreliable)]);
+
+        spawn_detached_reader(
+            Arc::clone(&reliable),
+            RELIABLE_CHANNEL,
+            Some(session.packet_tx.clone()),
+            inspector.clone(),
+            session.closed.clone(),
+            Arc::clone(&detached_channels),
+        );
+        spawn_detached_reader(
+            Arc::clone(&unreliable),
+            UNRELIABLE_CHANNEL,
+            None,
+            inspector,
+            session.closed.clone(),
+            detached_channels,
+        );
+
+        *session
+            .reliable_detached
+            .try_lock()
+            .expect("a fresh session is unshared") = Some(reliable);
+        *session
+            .unreliable_detached
+            .try_lock()
+            .expect("a fresh session is unshared") = Some(unreliable);
+
+        session
+    }
+
+    fn empty(capacity: usize) -> Self {
         let (packet_tx, packet_rx) = mpsc::channel(capacity);
 
         Self {
-            peer_connection,
+            peer_connection: None,
             reliable_channel: Arc::new(Mutex::new(None)),
             unreliable_channel: Arc::new(Mutex::new(None)),
+            reliable_detached: Arc::new(Mutex::new(None)),
+            unreliable_detached: Arc::new(Mutex::new(None)),
             message_buffer: Arc::new(Mutex::new(Message::new())),
+            reliable_write: Arc::new(Mutex::new(())),
             packet_tx,
             packet_rx: Arc::new(Mutex::new(packet_rx)),
-            closed: Arc::new(RwLock::new(false)),
+            closed: CancellationToken::new(),
         }
     }
 
@@ -107,25 +248,42 @@ impl Session {
     /// - Returns `NethernetError::DataChannel(...)` if the reliable channel is not set or if sending a segment fails.
     /// - Returns any error produced by `Message::split_into_segments` when segmenting the input.
     pub async fn send(&self, data: Bytes) -> Result<()> {
-        if *self.closed.read().await {
+        if self.closed.is_cancelled() {
             return Err(NethernetError::ConnectionClosed);
         }
 
-        let channel = {
-            let guard = self.reliable_channel.lock().await;
-            guard
-                .as_ref()
-                .ok_or_else(|| NethernetError::DataChannel("Reliable channel not set".to_string()))?
-                .clone()
+        let detached = self.reliable_detached.lock().await.clone();
+        let attached = if detached.is_none() {
+            self.reliable_channel.lock().await.clone()
+        } else {
+            None
         };
+        if detached.is_none() && attached.is_none() {
+            return Err(NethernetError::DataChannel(
+                "Reliable channel not set".to_string(),
+            ));
+        }
 
         let segments = Message::split_into_segments(data)?;
+
+        // One writer at a time, for the whole message. Segments of two messages
+        // interleaved on the wire decrement out of order, and the peer rejects both.
+        let _writing = self.reliable_write.lock().await;
         for segment in segments {
             let encoded = segment.encode();
-            channel
-                .send(&encoded)
-                .await
-                .map_err(|e| NethernetError::DataChannel(e.to_string()))?;
+            // The two channel types report distinct error enums, so each arm maps to
+            // NethernetError itself rather than the match yielding a common Result.
+            match (&detached, &attached) {
+                (Some(channel), _) => channel
+                    .write(&encoded)
+                    .await
+                    .map_err(|e| NethernetError::DataChannel(e.to_string()))?,
+                (None, Some(channel)) => channel
+                    .send(&encoded)
+                    .await
+                    .map_err(|e| NethernetError::DataChannel(e.to_string()))?,
+                (None, None) => unreachable!("checked above"),
+            };
         }
 
         Ok(())
@@ -137,25 +295,28 @@ impl Session {
     /// segment stream. If the session has been closed, or the underlying packet
     /// channel has been closed, this returns `Ok(None)`.
     pub async fn recv(&self) -> Result<Option<Bytes>> {
-        if *self.closed.read().await {
+        if self.closed.is_cancelled() {
             return Ok(None);
         }
 
         // Lock and receive - the lock is automatically released when MutexGuard
-        // goes out of scope at the end of this expression, even if cancelled
-        Ok(self.packet_rx.lock().await.recv().await)
+        // goes out of scope at the end of this expression, even if cancelled.
+        //
+        // Raced against closure, because the Session holds a `packet_tx` of its own:
+        // the queue therefore never reaches zero senders, so a plain `recv().await`
+        // would park forever on a session that closed while it waited.
+        let mut rx = self.packet_rx.lock().await;
+        tokio::select! {
+            _ = self.closed.cancelled() => Ok(None),
+            packet = rx.recv() => Ok(packet),
+        }
     }
 
     /// Shuts down the session by marking it closed and closing any attached data channels and the peer connection.
     ///
-    /// After this call the session is considered closed; calling `close` again is a no-op.
+    /// After this call the session is considered closed. Repeated calls are safe.
     pub async fn close(&self) -> Result<()> {
-        let mut closed = self.closed.write().await;
-        if *closed {
-            return Ok(());
-        }
-        *closed = true;
-        drop(closed);
+        self.closed.cancel();
 
         // Acquire lock, clone the channel, drop the lock, then close
         let reliable = self.reliable_channel.lock().await.clone();
@@ -168,44 +329,80 @@ impl Session {
             let _ = channel.close().await;
         }
 
-        self.peer_connection
-            .close()
-            .await
-            .map_err(NethernetError::WebRtc)?;
+        let reliable = self.reliable_detached.lock().await.clone();
+        if let Some(channel) = reliable {
+            let _ = channel.close().await;
+        }
+
+        let unreliable = self.unreliable_detached.lock().await.clone();
+        if let Some(channel) = unreliable {
+            let _ = channel.close().await;
+        }
+
+        if let Some(peer_connection) = &self.peer_connection {
+            peer_connection
+                .close()
+                .await
+                .map_err(NethernetError::WebRtc)?;
+        }
 
         Ok(())
     }
 
     /// Returns the current ICE connection state of the underlying peer connection.
+    ///
+    /// [`RTCIceConnectionState::Unspecified`] for a session built by
+    /// [`Session::from_detached_channels`]: it owns no peer connection, so the ICE
+    /// state belongs to whoever drives the transports.
     pub fn connection_state(&self) -> RTCIceConnectionState {
-        self.peer_connection.ice_connection_state()
+        self.peer_connection
+            .as_ref()
+            .map(|pc| pc.ice_connection_state())
+            .unwrap_or_default()
     }
 
     /// Gets a clone of the session's RTCPeerConnection.
-    pub fn peer_connection(&self) -> Arc<RTCPeerConnection> {
+    ///
+    /// `None` for a session built by [`Session::from_detached_channels`].
+    pub fn peer_connection(&self) -> Option<Arc<RTCPeerConnection>> {
         self.peer_connection.clone()
     }
 
     /// Reports whether the session has been closed.
     pub async fn is_closed(&self) -> bool {
-        *self.closed.read().await
+        self.closed.is_cancelled()
     }
 
     /// Checks if both reliable and unreliable channels are set.
     pub async fn is_fully_connected(&self) -> bool {
         // Avoid holding both locks at once to prevent potential deadlocks
-        let reliable_connected = self.reliable_channel.lock().await.is_some();
+        let reliable_connected = self.reliable_channel.lock().await.is_some()
+            || self.reliable_detached.lock().await.is_some();
         if !reliable_connected {
             return false;
         }
         self.unreliable_channel.lock().await.is_some()
+            || self.unreliable_detached.lock().await.is_some()
     }
 
     /// Waits for the WebRTC connection to be fully established.
     ///
     /// This method polls the ICE connection state until it reaches Connected or Completed state,
     /// or returns an error if the connection fails.
+    ///
+    /// # Errors
+    ///
+    /// [`NethernetError::InvalidState`] for a session built by
+    /// [`Session::from_detached_channels`]. Such a session has no peer connection to
+    /// observe, and reporting "connected" for a transport it cannot see would be a
+    /// guess — the caller that owns the transports already knows.
     pub async fn wait_for_connection(&self, timeout_ms: Option<u64>) -> Result<()> {
+        if self.peer_connection.is_none() {
+            return Err(NethernetError::InvalidState(
+                "session has no peer connection; the caller owns the transports".to_string(),
+            ));
+        }
+
         let timeout = timeout_ms.unwrap_or(5000);
         let max_attempts = (timeout / 100).max(1); // Check every 100ms
 
@@ -236,5 +433,112 @@ impl Session {
         }
 
         Err(NethernetError::Timeout)
+    }
+}
+
+/// Read one detached data channel until it closes or faults.
+///
+/// `packets` is `Some` only for the reliable channel; the unreliable channel is read
+/// to keep its SCTP stream drained and its reassembled messages are logged and
+/// dropped, as documented on [`Session::from_detached_channels`].
+fn spawn_detached_reader(
+    channel: Arc<DetachedDataChannel>,
+    label: &'static str,
+    packets: Option<mpsc::Sender<Bytes>>,
+    inspector: Option<SegmentInspector>,
+    closed: CancellationToken,
+    detached_channels: Arc<[Arc<DetachedDataChannel>; 2]>,
+) {
+    tokio::spawn(async move {
+        // One counter byte plus a full-size payload: exactly the
+        // `a=max-message-size:262144` a NetherNet peer is told it may use. A byte
+        // short and `read_data_channel` reports ErrShortBuffer and closes the
+        // stream, so undersizing this buffer surfaces as the peer hanging up.
+        let mut buf = vec![0u8; 1 + MAX_MESSAGE_SIZE];
+        let mut message = Message::new();
+
+        loop {
+            let read = tokio::select! {
+                _ = closed.cancelled() => return,
+                read = channel.read_data_channel(&mut buf) => read,
+            };
+
+            let n = match read {
+                // The remote reset the stream or shut down its writing half.
+                Ok((0, _)) => {
+                    tracing::debug!(label, "data channel closed by the remote peer");
+                    close_detached_channels(&closed, &detached_channels).await;
+                    return;
+                }
+                Ok((n, _)) => n,
+                Err(err) => {
+                    tracing::error!(label, reason = %format!("read: {err}"), "closing session on a data channel fault");
+                    close_detached_channels(&closed, &detached_channels).await;
+                    return;
+                }
+            };
+
+            let raw = Bytes::copy_from_slice(&buf[..n]);
+            if let Some(inspect) = &inspector {
+                inspect(label, &raw);
+            }
+
+            let segment = match MessageSegment::decode(raw) {
+                Ok(segment) => segment,
+                Err(err) => {
+                    tracing::error!(label, reason = %format!("decode segment: {err}"), "closing session on a data channel fault");
+                    close_detached_channels(&closed, &detached_channels).await;
+                    return;
+                }
+            };
+
+            // go-nethernet refuses any segmented message on the unreliable channel:
+            // an unordered, non-retransmitted stream can drop a segment, which would
+            // leave the reassembler stuck mid-message with no way to notice.
+            if packets.is_none() && segment.remaining_segments > 0 {
+                tracing::error!(
+                    label,
+                    reason = %format!("unexpected segment count: {}", segment.remaining_segments),
+                    "closing session on a data channel fault"
+                );
+                close_detached_channels(&closed, &detached_channels).await;
+                return;
+            }
+
+            let complete = match message.add_segment(segment) {
+                Ok(Some(complete)) => complete,
+                Ok(None) => continue,
+                Err(err) => {
+                    tracing::error!(label, reason = %format!("reassemble: {err}"), "closing session on a data channel fault");
+                    close_detached_channels(&closed, &detached_channels).await;
+                    return;
+                }
+            };
+
+            match &packets {
+                Some(packets) => {
+                    if packets.send(complete).await.is_err() {
+                        tracing::debug!(label, "session dropped; stopping reader");
+                        close_detached_channels(&closed, &detached_channels).await;
+                        return;
+                    }
+                }
+                None => tracing::debug!(
+                    label,
+                    bytes = complete.len(),
+                    "discarding a message on the unreliable channel; recv() serves the reliable one"
+                ),
+            }
+        }
+    });
+}
+
+async fn close_detached_channels(
+    closed: &CancellationToken,
+    channels: &[Arc<DetachedDataChannel>; 2],
+) {
+    closed.cancel();
+    for channel in channels {
+        let _ = channel.close().await;
     }
 }
