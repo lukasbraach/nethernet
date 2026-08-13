@@ -5,13 +5,31 @@ use crate::protocol::constants::{
 use crate::protocol::{Message, MessageSegment};
 use bytes::Bytes;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 use tokio::sync::{Mutex, mpsc};
+use tokio::time::{Instant, sleep};
 use tokio_util::sync::CancellationToken;
 use tracing;
 use webrtc::data::data_channel::DataChannel as DetachedDataChannel;
 use webrtc::data_channel::RTCDataChannel;
 use webrtc::ice_transport::ice_connection_state::RTCIceConnectionState;
 use webrtc::peer_connection::RTCPeerConnection;
+
+/// How long [`Session::close`] waits for queued data to reach the peer.
+///
+/// Generous on purpose: the cost of waiting too long is a slow close, and the cost of
+/// not waiting is silently losing whatever was written last.
+pub const DEFAULT_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How often [`Session::flush`] re-checks the send queue.
+const FLUSH_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+#[derive(Default)]
+struct CleanupState {
+    lock: Mutex<()>,
+    complete: AtomicBool,
+}
 
 /// Observes every raw data-channel message as it arrives, remaining-segment
 /// counter byte included, before it is parsed or reassembled.
@@ -90,6 +108,7 @@ pub struct Session {
     /// loop. A token rather than a flag so a [`Session::recv`] already parked on an
     /// empty queue wakes up instead of waiting for its caller's timeout.
     closed: CancellationToken,
+    cleanup: Arc<CleanupState>,
 }
 
 impl Session {
@@ -143,6 +162,7 @@ impl Session {
             inspector.clone(),
             session.closed.clone(),
             Arc::clone(&detached_channels),
+            Arc::clone(&session.cleanup),
         );
         spawn_detached_reader(
             Arc::clone(&unreliable),
@@ -151,6 +171,7 @@ impl Session {
             inspector,
             session.closed.clone(),
             detached_channels,
+            Arc::clone(&session.cleanup),
         );
 
         *session
@@ -179,6 +200,7 @@ impl Session {
             packet_tx,
             packet_rx: Arc::new(Mutex::new(packet_rx)),
             closed: CancellationToken::new(),
+            cleanup: Arc::new(CleanupState::default()),
         }
     }
 
@@ -269,6 +291,9 @@ impl Session {
         // One writer at a time, for the whole message. Segments of two messages
         // interleaved on the wire decrement out of order, and the peer rejects both.
         let _writing = self.reliable_write.lock().await;
+        if self.closed.is_cancelled() {
+            return Err(NethernetError::ConnectionClosed);
+        }
         for segment in segments {
             let encoded = segment.encode();
             // The two channel types report distinct error enums, so each arm maps to
@@ -314,9 +339,24 @@ impl Session {
 
     /// Shuts down the session by marking it closed and closing any attached data channels and the peer connection.
     ///
+    /// Reliable data is **drained first**: see [`Session::flush`]. Skipping that
+    /// discards anything still queued, because closing a data channel resets its SCTP
+    /// stream and a reset drops outstanding data.
+    ///
     /// After this call the session is considered closed. Repeated calls are safe.
     pub async fn close(&self) -> Result<()> {
+        // Reject new sends before waiting for a write already in progress. A sender
+        // that was queued on the same lock re-checks this state before writing.
         self.closed.cancel();
+        let _cleanup = self.cleanup.lock.lock().await;
+        if self.cleanup.complete.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let _writing = self.reliable_write.lock().await;
+
+        // A drained channel is the difference between the peer receiving the last
+        // thing written and never seeing it.
+        let _ = self.flush(DEFAULT_FLUSH_TIMEOUT).await;
 
         // Acquire lock, clone the channel, drop the lock, then close
         let reliable = self.reliable_channel.lock().await.clone();
@@ -346,6 +386,7 @@ impl Session {
                 .map_err(NethernetError::WebRtc)?;
         }
 
+        self.cleanup.complete.store(true, Ordering::Release);
         Ok(())
     }
 
@@ -366,6 +407,53 @@ impl Session {
     /// `None` for a session built by [`Session::from_detached_channels`].
     pub fn peer_connection(&self) -> Option<Arc<RTCPeerConnection>> {
         self.peer_connection.clone()
+    }
+
+    /// Bytes still queued for the peer on the reliable channel.
+    ///
+    /// `None` if no reliable channel has been installed.
+    pub async fn buffered_amount(&self) -> Option<usize> {
+        if let Some(channel) = self.reliable_detached.lock().await.clone() {
+            return Some(channel.buffered_amount());
+        }
+        let channel = self.reliable_channel.lock().await.clone();
+        match channel {
+            Some(channel) => Some(channel.buffered_amount().await),
+            None => None,
+        }
+    }
+
+    /// Wait until everything written has left for the peer, or `timeout` elapses.
+    ///
+    /// Returns `true` if the queue drained. **Call this before closing** if the last
+    /// thing written matters. Closing a data channel resets its SCTP stream
+    /// (RFC 6525), `Stream::shutdown` sends that reset immediately without consulting
+    /// `buffered_amount`, and a reset discards outstanding data — so a large write
+    /// followed promptly by a close reaches the peer only by luck. That is the whole
+    /// hazard: the writer sees `Ok`, the reader sees nothing, and nothing logs an
+    /// error on either side.
+    ///
+    /// Only the reliable channel is drained. The unreliable one makes no delivery
+    /// promise worth waiting on.
+    pub async fn flush(&self, timeout: Duration) -> bool {
+        let Some(mut remaining) = self.buffered_amount().await else {
+            return true;
+        };
+
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if remaining == 0 {
+                return true;
+            }
+            sleep(FLUSH_POLL_INTERVAL).await;
+            remaining = self.buffered_amount().await.unwrap_or(0);
+        }
+
+        remaining = self.buffered_amount().await.unwrap_or(0);
+        if remaining > 0 {
+            tracing::warn!(remaining, "flush timed out with data still queued");
+        }
+        remaining == 0
     }
 
     /// Reports whether the session has been closed.
@@ -448,6 +536,7 @@ fn spawn_detached_reader(
     inspector: Option<SegmentInspector>,
     closed: CancellationToken,
     detached_channels: Arc<[Arc<DetachedDataChannel>; 2]>,
+    cleanup: Arc<CleanupState>,
 ) {
     tokio::spawn(async move {
         // One counter byte plus a full-size payload: exactly the
@@ -467,13 +556,13 @@ fn spawn_detached_reader(
                 // The remote reset the stream or shut down its writing half.
                 Ok((0, _)) => {
                     tracing::debug!(label, "data channel closed by the remote peer");
-                    close_detached_channels(&closed, &detached_channels).await;
+                    close_detached_channels(&closed, &detached_channels, &cleanup).await;
                     return;
                 }
                 Ok((n, _)) => n,
                 Err(err) => {
                     tracing::error!(label, reason = %format!("read: {err}"), "closing session on a data channel fault");
-                    close_detached_channels(&closed, &detached_channels).await;
+                    close_detached_channels(&closed, &detached_channels, &cleanup).await;
                     return;
                 }
             };
@@ -487,7 +576,7 @@ fn spawn_detached_reader(
                 Ok(segment) => segment,
                 Err(err) => {
                     tracing::error!(label, reason = %format!("decode segment: {err}"), "closing session on a data channel fault");
-                    close_detached_channels(&closed, &detached_channels).await;
+                    close_detached_channels(&closed, &detached_channels, &cleanup).await;
                     return;
                 }
             };
@@ -501,7 +590,7 @@ fn spawn_detached_reader(
                     reason = %format!("unexpected segment count: {}", segment.remaining_segments),
                     "closing session on a data channel fault"
                 );
-                close_detached_channels(&closed, &detached_channels).await;
+                close_detached_channels(&closed, &detached_channels, &cleanup).await;
                 return;
             }
 
@@ -510,7 +599,7 @@ fn spawn_detached_reader(
                 Ok(None) => continue,
                 Err(err) => {
                     tracing::error!(label, reason = %format!("reassemble: {err}"), "closing session on a data channel fault");
-                    close_detached_channels(&closed, &detached_channels).await;
+                    close_detached_channels(&closed, &detached_channels, &cleanup).await;
                     return;
                 }
             };
@@ -519,7 +608,7 @@ fn spawn_detached_reader(
                 Some(packets) => {
                     if packets.send(complete).await.is_err() {
                         tracing::debug!(label, "session dropped; stopping reader");
-                        close_detached_channels(&closed, &detached_channels).await;
+                        close_detached_channels(&closed, &detached_channels, &cleanup).await;
                         return;
                     }
                 }
@@ -536,9 +625,15 @@ fn spawn_detached_reader(
 async fn close_detached_channels(
     closed: &CancellationToken,
     channels: &[Arc<DetachedDataChannel>; 2],
+    cleanup: &CleanupState,
 ) {
     closed.cancel();
+    let _cleanup = cleanup.lock.lock().await;
+    if cleanup.complete.load(Ordering::Acquire) {
+        return;
+    }
     for channel in channels {
         let _ = channel.close().await;
     }
+    cleanup.complete.store(true, Ordering::Release);
 }

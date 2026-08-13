@@ -304,6 +304,57 @@ async fn session_send_reaches_the_peer_with_a_zero_counter() {
     );
 }
 
+/// A large write followed immediately by `close` must still arrive.
+///
+/// This is the hazard `Session::close`'s flush exists for. Closing a data channel
+/// resets its SCTP stream (RFC 6525) and `Stream::shutdown` sends that reset without
+/// consulting `buffered_amount`, so anything still queued is discarded. Nothing errors
+/// on either side: the writer saw `Ok` and the reader simply never sees the bytes.
+///
+/// 300 KiB is enough to still be in the send queue when `close` is called on the very
+/// next line, which is exactly the shape of a host that writes a final packet and
+/// hangs up.
+#[tokio::test]
+async fn a_write_followed_by_close_is_not_discarded() {
+    let (session, reliable) = connected().await;
+
+    let payload = Bytes::from((0..300 * 1024).map(|i| i as u8).collect::<Vec<u8>>());
+    session
+        .send(payload.clone())
+        .await
+        .expect("send a large batch");
+    session.close().await.expect("close the session");
+
+    // Reassembled by hand off the peer's own channel: the claim is that the bytes
+    // left, not that our own reader saw them.
+    let mut message = Message::new();
+    let mut buf = vec![0u8; 1 + MAX_MESSAGE_SIZE];
+    let mut received = None;
+    for _ in 0..64 {
+        let Ok(Ok((n, _))) =
+            tokio::time::timeout(Duration::from_secs(2), reliable.read_data_channel(&mut buf))
+                .await
+        else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        let segment =
+            MessageSegment::decode(Bytes::copy_from_slice(&buf[..n])).expect("decode a segment");
+        if let Some(batch) = message.add_segment(segment).expect("reassemble") {
+            received = Some(batch);
+            break;
+        }
+    }
+
+    assert_eq!(
+        received.as_ref(),
+        Some(&payload),
+        "close discarded data that was still queued for the peer"
+    );
+}
+
 /// A framing fault closes the session, as go-nethernet closes the Conn: once a
 /// sequence is broken the message can never be completed, so carrying on would
 /// deliver silently truncated data.
